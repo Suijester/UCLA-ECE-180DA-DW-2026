@@ -199,11 +199,4 @@ module store_sets #(
             end
         end
     end
-
-    // TODO: a violation in the same cycle as a dispatch of the same PCs uses the
-    //       old SSIT (the new set applies from the next dispatch); fine for a
-    //       predictor, but note it in tests.
-    // TODO: decide with the LQ owner how a load treats a wait pointer whose store
-    //       has already drained (compare with the SQ head, stop waiting).
-
 endmodule
