@@ -7,7 +7,7 @@ import cocotb
 from cocotb.triggers import Timer
 
 SQ_SIZE = 8
-CACHE = 0x44332211     # cache word used by every test: byte0=11 .. byte3=44
+CACHE = 0      # bytes not forwarded come back as 0 (load_queue merges L1 data itself)
 
 
 def replicate(value, size):
@@ -36,7 +36,6 @@ async def run(dut, stores, head, ld_tail, ld_addr, ld_bytes, unknown=()):
     dut.ld_sq_tail.value = ld_tail
     dut.ld_word_addr.value = ld_addr
     dut.ld_bytes_accessed.value = ld_bytes
-    dut.cache_read_data.value = CACHE
     await Timer(1, units="ns")
     return (int(dut.fwd_data.value), int(dut.fwd_bytes_from_store.value),
             int(dut.fwd_all_from_store.value))
@@ -61,10 +60,10 @@ async def test_full_word_forward(dut):
 
 @cocotb.test()
 async def test_partial_overlap_merges_with_cache(dut):
-    """sb 0xAB to byte 1; lw of the word gets 0xAB in byte 1, cache elsewhere."""
+    """sb 0xAB to byte 1: only byte 1 is forwarded; the rest is 0."""
     stores = {0: (0x100, 0b0010, replicate(0xAB, 1))}
     data, from_store, all_fwd = await run(dut, stores, 0, 1, 0x100, 0xF)
-    assert data == 0x4433AB11, f"got {data:#x}"
+    assert data == 0x0000AB00, f"got {data:#x}"
     assert from_store == 0b0010
     assert all_fwd == 0
 
@@ -124,7 +123,6 @@ async def test_wraparound_excludes_younger(dut):
               0: (0x200, 0b0001, replicate(0x33, 1))}
     data, _, _ = await run(dut, stores, 6, 8, 0x200, 0b0001)
     assert data & 0xFF == 0x22, f"got byte {data & 0xFF:#x}"
-
 
 
 @cocotb.test()

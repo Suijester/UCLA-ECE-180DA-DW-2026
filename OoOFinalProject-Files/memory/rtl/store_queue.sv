@@ -219,7 +219,7 @@ module store_queue (
             sq_write_data[issue_idx] <= issue_write_data;
         end
     end
-    
+
     // ---------------------------------------------------------------------
     // control state
     // ---------------------------------------------------------------------
@@ -266,14 +266,20 @@ module store_queue (
                 sq_addr_valid[issue_idx] <= 1'b1;
             end
 
-            // 5. completion: valid/ready handshake. Once comp_valid is up, it and
-            //    its fields stay constant until load_result takes it (comp_ready)
+            // 5. completion: valid/ready handshake, held until load_result takes it,
+            //    except that a branch resolve updates it like load_queue's held result:
+            //    a mispredict drops a squashed store's completion, a correct resolve
+            //    clears comp_under_branch
             if (issue_keep) begin
                 comp_valid <= 1'b1;
                 comp_rob_tag <= issue_rob_tag;
                 comp_under_branch <= sq_under_branch[issue_idx] && !br_correct;
             end else if (comp_fire) begin
                 comp_valid <= 1'b0;
+            end else if (comp_valid && br_squash && comp_under_branch) begin
+                comp_valid <= 1'b0;                       // its store was squashed: drop it
+            end else if (comp_valid && br_correct) begin
+                comp_under_branch <= 1'b0;                // its branch resolved correctly
             end
 
             // 6. drain handshake with L1 (the head entry is retired, so a squash never touches it)

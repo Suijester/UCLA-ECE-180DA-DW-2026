@@ -434,3 +434,38 @@ async def test_completion_held_until_ready(dut):
     await settle()
     assert dut.comp_valid.value == 1
     assert int(dut.comp_rob_tag.value) == tag(1), "second completion has the wrong tag"
+
+
+
+
+@cocotb.test()
+async def test_squash_drops_held_completion(dut):
+    """A completion waiting for comp_ready is dropped if its store is squashed."""
+    await setup(dut)
+    await dispatch(dut, 0, under_branch=1)
+    dut.comp_ready.value = 0                         # completion queue full
+    await issue(dut, 0, 0x1100, 0x11)
+    assert dut.comp_under_branch.value == 1
+    dut.br_resolve_valid.value = 1                   # the branch mispredicted
+    dut.br_mispredict.value = 1
+    await tick(dut)
+    dut.br_resolve_valid.value = 0
+    dut.br_mispredict.value = 0
+    dut.comp_ready.value = 1                         # queue has room again
+    await settle()
+    assert dut.comp_valid.value == 0, "sent a completion for a squashed store"
+
+
+@cocotb.test()
+async def test_correct_resolve_updates_held_completion(dut):
+    """A held completion's under_branch bit clears when its branch resolves correctly."""
+    await setup(dut)
+    await dispatch(dut, 0, under_branch=1)
+    dut.comp_ready.value = 0
+    await issue(dut, 0, 0x1200, 0x12)
+    dut.br_resolve_valid.value = 1                   # resolved correctly
+    await tick(dut)
+    dut.br_resolve_valid.value = 0
+    await settle()
+    assert dut.comp_valid.value == 1, "dropped a completion on a correct resolve"
+    assert dut.comp_under_branch.value == 0, "completion still marked under a resolved branch"
