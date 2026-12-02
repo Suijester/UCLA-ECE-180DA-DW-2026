@@ -23,14 +23,20 @@ module load_result (
     output logic store_out_ready,
     input rob_tag_t store_out_rob_tag,
     input logic store_out_comp_under_branch,
-    
 
+    //branch recovery
+    input logic br_resolve_valid,
+    input logic br_mispredict,
+    
     //to writeback/rob
     output logic result_valid,
     input logic result_ready,
     output execution_result_t result
 );
 
+logic br_squash, br_correct;
+assign br_squash = br_resolve_valid && br_mispredict;
+assign br_correct = br_resolve_valid && !br_mispredict;
 
 
 logic [XLEN-1:0] shifted_data, load_data;
@@ -62,20 +68,19 @@ always_comb begin: create_execution_result_t
     load_result.writeback_valid = 1'b1;
     load_result.writeback_pdst = load_out_writeback_pdst;
     load_result.value = load_data;
-    load_result.under_unresolved_branch = load_out_under_unresolved_branch;
+    load_result.under_unresolved_branch = load_out_under_unresolved_branch && !br_correct;
 
     store_result.rob_tag = store_out_rob_tag;
     store_result.writeback_valid = 'b0;
     store_result.writeback_pdst = 'b0;
     store_result.value = 'b0;
-    store_result.under_unresolved_branch = store_out_comp_under_branch;
+    store_result.under_unresolved_branch = store_out_comp_under_branch && !br_correct;
 end
 
 logic load_rd_val, store_rd_val;
 execution_result_t load_rd, store_rd;
 
-circular_fifo #(
-    .T(execution_result_t),
+completion_fifo #(
     .DEPTH(4)
 ) u_load_complete (
     .clk(clk),
@@ -87,11 +92,13 @@ circular_fifo #(
 
     .read_val(load_rd_val),
     .read_data(load_rd),
-    .read_ready(!store_sel && grant_valid && result_ready) //rr_arbiter grant + backend ready
+    .read_ready(!store_sel && grant_valid && result_ready),
+
+    .br_resolve_valid(br_resolve_valid),
+    .br_mispredict(br_mispredict)
 );
 
-circular_fifo #(
-    .T(execution_result_t),
+completion_fifo #(
     .DEPTH(4)
 ) u_store_complete (
     .clk(clk),
@@ -103,8 +110,12 @@ circular_fifo #(
 
     .read_val(store_rd_val),
     .read_data(store_rd),
-    .read_ready(store_sel && grant_valid && result_ready) //rr_arbiter grant + backend ready
+    .read_ready(store_sel && grant_valid && result_ready),
+
+    .br_resolve_valid(br_resolve_valid),
+    .br_mispredict(br_mispredict)
 );
+
 
 logic [1:0] reqs;
 assign reqs = {store_rd_val, load_rd_val};
@@ -123,8 +134,14 @@ rr_arbiter # (
     .grant_valid(grant_valid)
 );
 
-assign result = store_sel ? store_rd : load_rd;
-assign result_valid = grant_valid;
+always_comb begin
+    result = store_sel ? store_rd : load_rd;
+    if (br_correct) begin
+        result.under_unresolved_branch = 1'b0;
+    end
+end
+
+assign result_valid = grant_valid && !br_squash;
 
 
 endmodule

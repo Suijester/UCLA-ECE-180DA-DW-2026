@@ -70,7 +70,11 @@ module load_queue (
     input line_addr_t wake_line_addr,
 
     output logic full,
-    output logic empty
+    output logic empty,
+
+    //branch recovery
+    input logic br_resolve_valid,
+    input logic br_mispredict
 
 );
 
@@ -83,13 +87,16 @@ logic dispatch_fire, retire_fire;
 logic req_held;
 lq_idx_t held_req_idx;
 
+//track lq slots belonging to squashed loads whose l1 transactions arent done yet
+logic [LQ_SIZE -1:0] discard_response;
+
 assign full = count == LQ_SIZE;
 assign empty = count == 0;
 
 
-assign disp_ready = !full;
+assign disp_ready = !full && !br_squash && !discard_response[tail];
 assign dispatch_fire = disp_valid && disp_ready;
-assign retire_fire = retire_valid && !empty && lq[head].valid && (lq[head].rob_tag == retire_rob_tag) && lq[head].executed;
+assign retire_fire = retire_valid && !empty && lq[head].valid && !lq_squash_mask[head] && (lq[head].rob_tag == retire_rob_tag) && lq[head].executed;
 
 //pass oldest eligible load to sq for dependency checking
 assign check_valid = check_found;
@@ -107,6 +114,7 @@ always_ff @ (posedge clk or negedge rst_n) begin
         held_result_idx <= '0;
         req_held <= 'b0;
         held_req_idx <= 'b0;
+        discard_response <= 'b0;
 
         for (int i = 0; i < LQ_SIZE; i++) begin
             lq[i] <= 'b0;
@@ -124,7 +132,7 @@ always_ff @ (posedge clk or negedge rst_n) begin
             lq[tail].mem_size <= disp_inst.decoded.mem_size;
             lq[tail].load_unsigned <= disp_inst.decoded.load_unsigned;
             lq[tail].writeback_pdst <= disp_inst.pdst;
-            lq[tail].under_unresolved_branch <= disp_inst.under_unresolved_branch;
+            lq[tail].under_unresolved_branch <= disp_inst.under_unresolved_branch && !br_correct;
             lq[tail].executed <= 'b0; 
             lq[tail].sq_checked <= 'b0;
             lq[tail].l1_waiting <= 'b0;
@@ -156,7 +164,7 @@ always_ff @ (posedge clk or negedge rst_n) begin
 
         end
 
-        if (l1_req_fire) begin
+        if (l1_req_fire  && !discard_response[l1_req_ld_id] && !lq_squash_mask[l1_req_ld_id]) begin
             lq[l1_req_ld_id].sq_checked <= 'b1;
             lq[l1_req_ld_id].l1_waiting <= 'b1;
             lq[l1_req_ld_id].l1_retry <= 'b0;
@@ -194,7 +202,7 @@ always_ff @ (posedge clk or negedge rst_n) begin
         end 
 
         // Handle L1 response
-        if (l1_resp_valid && lq[l1_resp_ld_id].valid && lq[l1_resp_ld_id].l1_waiting) begin
+        if (l1_resp_valid && lq[l1_resp_ld_id].valid && !lq_squash_mask[l1_resp_ld_id] && lq[l1_resp_ld_id].l1_waiting) begin
             lq[l1_resp_ld_id].l1_waiting <= 1'b0;
 
             if (l1_resp_hit) begin
@@ -228,10 +236,46 @@ always_ff @ (posedge clk or negedge rst_n) begin
             result_held <= 1'b0;
         end
 
-        
+        //flushing logic
+        for (int i = 0; i < LQ_SIZE; i++) begin
+            if (lq_squash_mask[i]) begin
+                lq[i].valid <= 1'b0;
+                lq[i].addr_valid <= 1'b0;
+                lq[i].result_pending <= 1'b0;
+                lq[i].executed <= 1'b0;
+                lq[i].sq_checked <= 1'b0;
+                lq[i].wait_wake <= 1'b0;
+                lq[i].wake_seen <= 1'b0;
+                lq[i].l1_retry <= 1'b0;
+                lq[i].under_unresolved_branch <= 1'b0;
+                lq[i].l1_waiting <= 1'b0;
+            end else if (br_correct) begin
+                lq[i].under_unresolved_branch <= 1'b0;
+            end
+        end
+
+        if (br_squash) begin
+            tail <= lq_idx_t'(head + survivors);
+        end
+
+        if (result_held && lq_squash_mask[held_result_idx]) begin
+            result_held <= 1'b0;
+        end
+        for (int i = 0; i < LQ_SIZE; i++) begin
+            if (lq_squash_mask[i]) begin
+                if (lq[i].l1_waiting ||
+                    (req_held && held_req_idx == lq_idx_t'(i))) begin
+                    discard_response[i] <= 1'b1;
+                end
+            end
+
+            // Response takes priority over setting discard bit
+            if (l1_resp_valid && l1_resp_ld_id == lq_idx_t'(i)) begin
+                discard_response[i] <= 1'b0;
+            end
+        end
 
         count <= count_d;
-
     end
 end
 
@@ -239,7 +283,7 @@ end
 logic issue_found;
 lq_idx_t issue_idx; 
 
-assign issue_ready = issue_found && !lq[issue_idx].addr_valid;
+assign issue_ready = issue_found && !lq[issue_idx].addr_valid && !lq_squash_mask[issue_idx];
 
 always_comb begin
     issue_found = 'b0;
@@ -254,11 +298,13 @@ always_comb begin
 end
 
 always_comb begin
-    case ({dispatch_fire, retire_fire}) 
-        2'b01: count_d = count - 1;
-        2'b10: count_d = count + 1;
-        default: count_d = count;
-    endcase
+    count_d = count - squash_count;
+    if (dispatch_fire) begin
+        count_d = count_d + 1'b1;
+    end
+    if (retire_fire) begin
+        count_d = count_d -1'b1;
+    end
 end
 
 //determine action based on sq result
@@ -306,7 +352,7 @@ always_comb begin: assign_results
         load_out_mem_size = lq[selected_result_idx].mem_size;
         load_out_byte_offset = lq[selected_result_idx].byte_offset;
         load_out_unsigned = lq[selected_result_idx].load_unsigned;
-        load_out_under_unresolved_branch = lq[selected_result_idx].under_unresolved_branch;
+        load_out_under_unresolved_branch = lq[selected_result_idx].under_unresolved_branch && !br_correct;
         load_out_writeback_pdst = lq[selected_result_idx].writeback_pdst;
     end
 end
@@ -337,7 +383,7 @@ always_comb begin: find_oldest_load
         lq_idx_t idx;
         idx = head+lq_idx_t'(i);
 
-        if (!check_found && lq[idx].valid && lq[idx].addr_valid && !lq[idx].sq_checked && !(req_held && held_req_idx == idx)) begin
+        if (!check_found && lq[idx].valid && !lq_squash_mask[idx] && lq[idx].addr_valid && !lq[idx].sq_checked && !(req_held && held_req_idx == idx)) begin
             check_found = 1'b1;
             check_idx = idx;
         end
@@ -358,10 +404,7 @@ always_comb begin : find_oldest_result
         lq_idx_t idx;
         idx = head + lq_idx_t'(i);
 
-        if (!result_found &&
-            lq[idx].valid &&
-            lq[idx].result_pending) begin
-
+        if (!result_found && lq[idx].valid && !lq_squash_mask[idx] && lq[idx].result_pending) begin
             result_found = 1'b1;
             result_idx = idx;
         end
@@ -380,11 +423,7 @@ always_comb begin : find_oldest_l1
         int idx;
         idx = (int'(head) + offset) % LQ_SIZE;
 
-        if (!l1_found &&
-            lq[idx].valid &&
-            lq[idx].l1_retry &&
-            !lq[idx].l1_waiting &&
-            !lq[idx].wait_wake) begin
+        if (!l1_found && lq[idx].valid && !lq_squash_mask[idx] && lq[idx].l1_retry && !lq[idx].l1_waiting && !lq[idx].wait_wake && !(req_held && held_req_idx == lq_idx_t'(idx))) begin
 
             l1_found = 1'b1;
             l1_idx = lq_idx_t'(idx);
@@ -400,10 +439,9 @@ lq_idx_t selected_result_idx;
 logic selected_result_valid;
 
 always_comb begin
-    selected_result_valid = result_held || result_found;
     selected_result_idx = result_held ? held_result_idx : result_idx;
+    selected_result_valid = (result_held || result_found) && !lq_squash_mask[selected_result_idx];    
 end
-
 //finding eligible entries from mshr wakeup
 logic [LQ_SIZE-1:0] wake_match;
 
@@ -411,9 +449,30 @@ always_comb begin: find_mshr_wakeup
     for (int i = 0; i < LQ_SIZE; i++) begin
         wake_match[i] = wake_valid &&
             lq[i].valid &&
+            lq[i].addr_valid &&
+            !lq_squash_mask[i] &&
             (lq[i].addr[XLEN-1:OFFSET_BITS] == wake_line_addr);
     end
 end
+
+//find elements that need to be squashed
+
+logic br_squash, br_correct;
+logic [LQ_SIZE-1:0] lq_squash_mask;
+
+logic [$clog2(LQ_SIZE):0] squash_count, survivors;
+
+assign br_squash = br_resolve_valid && br_mispredict;
+assign br_correct = br_resolve_valid && !br_mispredict;
+
+always_comb begin: find_LQ_squash
+    for (int i = 0; i < LQ_SIZE; i++) begin
+        lq_squash_mask[i] = br_squash && lq[i].valid && lq[i].under_unresolved_branch;
+    end
+end
+
+assign squash_count = $countones(lq_squash_mask);
+assign survivors = count - squash_count;
 
 endmodule
 
