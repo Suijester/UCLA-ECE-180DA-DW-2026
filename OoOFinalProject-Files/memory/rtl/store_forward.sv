@@ -4,14 +4,15 @@ import rv32_ooo_pkg::*;
 // forward & merge (store-to-load forwarding)
 //
 // For each byte a load needs: take it from the YOUNGEST store that is OLDER
-// than the load, has the same word address, and writes that byte. If no such
-// store exists, take the byte from the cache (l1_cache resp_read_data, or the
-// MSHR's early-restart word).
+// than the load, has the same word address, and writes that byte. Bytes with
+// no such store come back as 0; load_queue merges them with its own L1 data
+// using fwd_bytes_from_store.
 //
-// Purely combinational, built as three parallel steps:
-//   1. OLDER_MASK     : which SQ slots are older than the load
-//   2. BYTE_MATCH     : which slots write each byte the load needs
-//   3. YOUNGEST_SELECT: per byte, the matching slot closest to the load
+// Purely combinational, built as parallel steps:
+//   1. OLDER_MASK       : which SQ slots are older than the load
+//   2. FIND_BYTE_MATCHES: which slots write each byte the load needs
+//   3. YOUNGEST_SELECT  : per byte, the matching slot closest to the load
+//   4. sq_stall         : an older store has no address yet -> the load waits
 //
 // Age: a load records the SQ tail when it is allocated (ld_sq_tail). Slots
 // from the SQ head up to that tail are older than the load. A slot's age is
@@ -34,13 +35,11 @@ module store_forward (
     input logic [3:0] sq_bytes_accessed [SQ_SIZE],
     input logic [XLEN-1:0] sq_write_data [SQ_SIZE],
 
-    // cache word (l1_cache resp_read_data, or the MSHR early-restart word)
-    input logic [XLEN-1:0] cache_read_data,
-
-    // result (to load_result for extract / extend)
+    // result (to load_queue)
     output logic [XLEN-1:0] fwd_data,
     output logic [3:0] fwd_bytes_from_store,          // which bytes came from a store
-    output logic fwd_all_from_store,                 // every needed byte forwarded: cache not needed
+    output logic fwd_all_from_store,                  // every needed byte forwarded: cache not needed
+
     // conservative disambiguation: an older store has no address yet, so the
     // load can't tell whether it depends on it -> the load must wait
     output logic sq_stall
@@ -74,7 +73,7 @@ module store_forward (
     always_comb begin : FIND_BYTE_MATCHES
         for (int i = 0; i < SQ_SIZE; i++) begin
             for (int b = 0; b < 4; b++) begin
-                 byte_match[i][b] = older[i] && sq_addr_valid[i]
+                byte_match[i][b] = older[i] && sq_addr_valid[i]
                                 && (sq_word_addr[i] == ld_word_addr)
                                 && sq_bytes_accessed[i][b]
                                 && ld_bytes_accessed[b];
@@ -87,7 +86,7 @@ module store_forward (
     //    L1 tag compare), so the result is the youngest older store
     always_comb begin : YOUNGEST_SELECT
         st_idx_t slot;
-        fwd_data = cache_read_data;
+        fwd_data = '0;
         fwd_bytes_from_store = '0;
 
         for (int a = 0; a < SQ_SIZE; a++) begin
@@ -105,6 +104,7 @@ module store_forward (
 
     // 4. conservative: stall while any older store's address is still unknown
     assign sq_stall = |(older & ~sq_addr_valid);
+
     // NOTE: a store keeps forwarding until L1 confirms its write (drain hit),
     //   so a load never misses its bytes while the store is in flight to L1.
 
