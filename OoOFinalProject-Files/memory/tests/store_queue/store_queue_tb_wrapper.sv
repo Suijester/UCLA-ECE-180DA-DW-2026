@@ -10,6 +10,7 @@ module store_queue_tb_wrapper
     input logic disp_valid,
     input logic [ROB_TAG_W-1:0] disp_rob_tag,        // {generation, index}
     input logic disp_under_branch,
+    input logic [XLEN-1:0] disp_pc,
     output logic disp_ready,
     output logic [$clog2(SQ_SIZE):0] disp_st_ptr,
 
@@ -19,6 +20,9 @@ module store_queue_tb_wrapper
     input logic [XLEN-1:0] issue_word_addr,
     input logic [3:0] issue_bytes_accessed,
     input logic [XLEN-1:0] issue_write_data,
+    output logic issue_done,
+    output logic [$clog2(SQ_SIZE):0] issue_st_ptr,
+    output logic [XLEN-1:0] issue_pc,
 
     output logic comp_valid,
     input logic comp_ready,
@@ -64,6 +68,7 @@ module store_queue_tb_wrapper
         disp_inst_s = '0;
         disp_inst_s.rob_tag = rob_tag_t'(disp_rob_tag);
         disp_inst_s.under_unresolved_branch = disp_under_branch;
+        disp_inst_s.decoded.pc = disp_pc;
     end
 
     assign comp_rob_tag = flatten_rob_tag(comp_tag_s);
@@ -77,6 +82,7 @@ module store_queue_tb_wrapper
         .issue_word_addr(issue_word_addr),
         .issue_bytes_accessed(issue_bytes_accessed),
         .issue_write_data(issue_write_data),
+        .issue_done(issue_done), .issue_st_ptr(issue_st_ptr), .issue_pc(issue_pc),
         .comp_valid(comp_valid), .comp_ready(comp_ready),
         .comp_rob_tag(comp_tag_s), .comp_under_branch(comp_under_branch),
         .rob_head_tag(rob_tag_t'(rob_head_tag)),

@@ -26,6 +26,7 @@ def idle_inputs(dut):
     dut.disp_valid.value = 0
     dut.disp_rob_tag.value = 0
     dut.disp_under_branch.value = 0
+    dut.disp_pc.value = 0
     dut.issue_valid.value = 0
     dut.issue_rob_tag.value = 0
     dut.issue_word_addr.value = 0
@@ -63,16 +64,20 @@ async def setup(dut):
     await settle()
 
 
-async def dispatch(dut, rob_index, under_branch=0):
-    """Dispatch one store: it takes the tail entry, with no address yet."""
+async def dispatch(dut, rob_index, under_branch=0, pc=0):
+    """Dispatch one store: it takes the tail entry, with no address yet.
+    Returns the SQ pointer it was given (disp_st_ptr)."""
     dut.disp_valid.value = 1
     dut.disp_rob_tag.value = tag(rob_index)
     dut.disp_under_branch.value = under_branch
+    dut.disp_pc.value = pc
     await settle()
     assert dut.disp_ready.value == 1, "store queue refused a dispatch"
+    st_ptr = int(dut.disp_st_ptr.value)
     await tick(dut)
     dut.disp_valid.value = 0
     await settle()
+    return st_ptr
 
 
 async def issue(dut, rob_index, addr, data, bytes_en=0xF):
@@ -84,11 +89,13 @@ async def issue(dut, rob_index, addr, data, bytes_en=0xF):
     dut.issue_bytes_accessed.value = bytes_en
     await settle()
     assert dut.issue_ready.value == 1, "store queue refused an issue"
+    reported = (int(dut.issue_done.value), int(dut.issue_st_ptr.value), int(dut.issue_pc.value))
     await tick(dut)
     dut.issue_valid.value = 0
     await settle()
     assert dut.comp_valid.value == 1, "no completion for an issued store"
     assert int(dut.comp_rob_tag.value) == tag(rob_index), "completion carries the wrong ROB tag"
+    return reported            # (issue_done, issue_st_ptr, issue_pc) in the issue cycle
 
 
 async def alloc(dut, rob_index, addr, data, bytes_en=0xF, under_branch=0):
@@ -469,3 +476,35 @@ async def test_correct_resolve_updates_held_completion(dut):
     await settle()
     assert dut.comp_valid.value == 1, "dropped a completion on a correct resolve"
     assert dut.comp_under_branch.value == 0, "completion still marked under a resolved branch"
+
+
+@cocotb.test()
+async def test_issue_reports_st_ptr_and_pc(dut):
+    """Issue reports the store's full SQ pointer (as given at dispatch) and its PC."""
+    await setup(dut)
+    p0 = await dispatch(dut, 0, pc=0x400)
+    p1 = await dispatch(dut, 1, pc=0x404)
+    done, ptr, pc = await issue(dut, 1, 0x1300, 0x13)      # younger store issues first
+    assert done == 1, "issue_done not raised"
+    assert ptr == p1 and pc == 0x404, f"got ptr {ptr} pc {pc:#x}, expected {p1} 0x404"
+    done, ptr, pc = await issue(dut, 0, 0x1304, 0x14)
+    assert done == 1, "issue_done not raised"
+    assert ptr == p0 and pc == 0x400, f"got ptr {ptr} pc {pc:#x}, expected {p0} 0x400"
+
+
+@cocotb.test()
+async def test_issue_st_ptr_keeps_wrap_bit(dut):
+    """After the queue wraps around, issue_st_ptr still carries the wrap bit."""
+    await setup(dut)
+    for i in range(SQ_SIZE):                         # fill, retire and drain 8 stores
+        await alloc(dut, i, 0x1400 + 4 * i, i)
+    dut.rob_head_tag.value = tag(SQ_SIZE)
+    await tick(dut)
+    await settle()
+    for i in range(SQ_SIZE):
+        await drain_one(dut, 0x1400 + 4 * i, i)
+    p = await dispatch(dut, SQ_SIZE, pc=0x500)       # slot 0 again, wrap bit now set
+    assert p == SQ_SIZE, f"dispatch pointer {p}, expected {SQ_SIZE}"
+    _, ptr, pc = await issue(dut, SQ_SIZE, 0x1500, 0x15)
+    assert ptr == SQ_SIZE, f"issue_st_ptr {ptr} lost the wrap bit"
+    assert pc == 0x500

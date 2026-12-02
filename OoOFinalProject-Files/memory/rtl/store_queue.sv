@@ -34,6 +34,11 @@ module store_queue (
     input logic [3:0] issue_bytes_accessed,           // address_gen.bytes_accessed
     input logic [XLEN-1:0] issue_write_data,          // address_gen.store_data (copied into every lane)
 
+    // the store filled this cycle (store_sets st_issue / violation training)
+    output logic issue_done,                          // a store was filled this cycle
+    output st_ptr_t issue_st_ptr,                     // its full SQ pointer, wrap bit included
+    output logic [XLEN-1:0] issue_pc,                 // its PC (store_sets viol_store_pc)
+
     // completion to the ROB, valid/ready: held constant until comp_ready
     // (load_result packs execution_result_t with writeback_valid = 0)
     output logic comp_valid,
@@ -86,6 +91,7 @@ module store_queue (
     logic [SQ_SIZE-1:0] sq_retired;
     logic [SQ_SIZE-1:0] sq_under_branch;
     rob_tag_t sq_rob_tag [SQ_SIZE];
+    logic [XLEN-1:0] sq_pc [SQ_SIZE];                 // saved at dispatch, reported at issue
 
     // pointers: one extra wrap bit above the index
     //   empty: head == tail      full: same index, different wrap bit
@@ -158,6 +164,12 @@ module store_queue (
     assign issue_fire = issue_valid && issue_ready;
     assign issue_keep = issue_fire && !sq_squash_mask[issue_idx];   // squashed this cycle: drop it
 
+    // report the filled store: the wrap bit can't come from issue_idx alone,
+    // so rebuild the full pointer as head + the entry's distance from the head
+    assign issue_done = issue_keep;
+    assign issue_st_ptr = head + st_ptr_t'(st_idx_t'(issue_idx - head_idx));
+    assign issue_pc = sq_pc[issue_idx];
+
     // ---------------------------------------------------------------------
     // completion: registered, held until load_result takes it
     // ---------------------------------------------------------------------
@@ -212,6 +224,7 @@ module store_queue (
     always_ff @(posedge clk) begin : SQ_PAYLOAD
         if (disp_keep) begin
             sq_rob_tag[disp_idx] <= disp_inst.rob_tag;
+            sq_pc[disp_idx] <= disp_inst.decoded.pc;
         end
         if (issue_keep) begin
             sq_word_addr[issue_idx] <= issue_word_addr;
