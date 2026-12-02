@@ -1,4 +1,5 @@
 import rv32_ooo_pkg::*;
+import mem_pkg::*;
 
 module memory_top_tb_wrapper (
     input logic clk,
@@ -34,7 +35,15 @@ module memory_top_tb_wrapper (
     output logic ram_request_valid,
     output logic ram_request_write,
     output logic [31:0] ram_request_address,
-    output logic ram_response_ready
+    output logic ram_response_ready,
+    output logic dbg_l1_valid, dbg_l1_ready, dbg_l1_resp_valid,
+    output logic dbg_l1_resp_hit, dbg_req_held, dbg_lq_empty,
+    output logic [XLEN-1:0] dbg_l1_addr,
+    output logic [3:0] dbg_l1_mask,
+    output lq_idx_t dbg_l1_id, dbg_l1_resp_id,
+    output logic [LQ_SIZE-1:0] dbg_discard_response,
+    output logic [MSHR_COUNT-1:0] dbg_mshr_valid,
+    output logic [2:0] dbg_load_fifo_count
 );
     backend_memory_if backend_if();
     data_memory_if dmem_if();
@@ -95,4 +104,18 @@ module memory_top_tb_wrapper (
         .disp_inst(disp_inst),
         .disp_ready(disp_ready)
     );
+    // Observation only: no internal signals are driven by the wrapper.
+    assign dbg_l1_valid = dut.lq_l1_req_valid;
+    assign dbg_l1_ready = dut.req_ready && dut.l1_grant_valid && !dut.l1_grant_index;
+    assign dbg_l1_addr = dut.lq_l1_req_addr;
+    assign dbg_l1_mask = dut.lq_l1_req_byte_mask;
+    assign dbg_l1_id = dut.lq_l1_req_ld_id;
+    assign dbg_l1_resp_valid = dut.l1_resp_valid && !dut.resp_is_store;
+    assign dbg_l1_resp_hit = dut.l1_resp_hit;
+    assign dbg_l1_resp_id = dut.l1_resp_ld_id;
+    assign dbg_req_held = dut.u_load_queue.req_held;
+    assign dbg_lq_empty = dut.lq_empty;
+    assign dbg_discard_response = dut.u_load_queue.discard_response;
+    assign dbg_mshr_valid = dut.u_mshr_file.mshr_valid;
+    assign dbg_load_fifo_count = dut.u_load_result.u_load_complete.count;
 endmodule

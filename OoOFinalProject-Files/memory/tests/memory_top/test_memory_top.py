@@ -15,7 +15,7 @@ async def start(dut):
     dut.clk.value = 0
     dut.rst_n.value = 0
     for name in (
-        "disp_valid", "disp_mem_cmd", "disp_mem_size", "disp_tag", "disp_pdst",
+        "disp_under_branch", "disp_valid", "disp_mem_cmd", "disp_mem_size", "disp_tag", "disp_pdst",
         "issue_valid", "issue_mem_cmd", "issue_mem_size", "issue_tag",
         "source_1", "source_2", "issue_immediate", "retire_valid", "retire_tag",
         "rob_head_tag", "branch_resolve_valid", "branch_mispredict",
@@ -1048,3 +1048,437 @@ async def end_to_end_store_commit_and_reload(dut):
     )
 
     ram_task.cancel()
+
+@cocotb.test()
+async def test_load_branch_mispredict(dut):
+    await start(dut)
+
+    # Dispatch a non-speculative load
+    dut.disp_under_branch.value = 0
+    await dispatch(dut, MEM_LOAD, 1)
+
+    # Dispatch two speculative loads
+    dut.disp_under_branch.value = 1
+    await dispatch(dut, MEM_LOAD, 2)
+    await dispatch(dut, MEM_LOAD, 3)
+    dut.disp_under_branch.value = 0
+
+    # Trigger branch misprediction
+    dut.branch_resolve_valid.value = 1
+    dut.branch_mispredict.value = 1
+
+    await RisingEdge(dut.clk)
+    await FallingEdge(dut.clk)
+
+    dut.branch_resolve_valid.value = 0
+    dut.branch_mispredict.value = 0
+
+    # Check that squashed loads can no longer issue
+    dut.issue_mem_cmd.value = MEM_LOAD
+    dut.issue_valid.value = 0
+
+    for tag in [2, 3]:
+        dut.issue_tag.value = tag
+        await settle()
+
+        assert int(dut.issue_ready.value) == 0, \
+            f"Squashed load {tag} is still present in LQ"
+
+    # Older non-speculative load should survive
+    dut.issue_tag.value = 1
+    await settle()
+
+    assert int(dut.issue_ready.value) == 1, \
+        "Non-speculative load was incorrectly squashed"
+
+    dut.issue_valid.value = 0
+
+    # Verify that freed entries can be reused
+    await dispatch(dut, MEM_LOAD, 4)
+    await dispatch(dut, MEM_LOAD, 5)
+
+    dut._log.info("Load branch misprediction test passed")
+
+@cocotb.test()
+async def test_load_branch_correct_then_mispredict(dut):
+    await start(dut)
+
+    # Dispatch load under first unresolved branch
+    dut.disp_under_branch.value = 1
+    await dispatch(dut, MEM_LOAD, 1)
+
+    # First branch resolves correctly
+    dut.branch_resolve_valid.value = 1
+    dut.branch_mispredict.value = 0
+
+    await RisingEdge(dut.clk)
+    await FallingEdge(dut.clk)
+
+    dut.branch_resolve_valid.value = 0
+
+    # Dispatch load under a second unresolved branch
+    await dispatch(dut, MEM_LOAD, 2)
+    dut.disp_under_branch.value = 0
+
+    # Second branch mispredicts
+    dut.branch_resolve_valid.value = 1
+    dut.branch_mispredict.value = 1
+
+    await RisingEdge(dut.clk)
+    await FallingEdge(dut.clk)
+
+    dut.branch_resolve_valid.value = 0
+    dut.branch_mispredict.value = 0
+
+    dut.issue_mem_cmd.value = MEM_LOAD
+    dut.issue_valid.value = 0
+
+    # First load should survive
+    dut.issue_tag.value = 1
+    await settle()
+
+    assert int(dut.issue_ready.value) == 1, \
+        "Correctly resolved load was incorrectly squashed"
+
+    # Second load should be squashed
+    dut.issue_tag.value = 2
+    await settle()
+
+    assert int(dut.issue_ready.value) == 0, \
+        "Speculative load was not squashed"
+
+    dut.issue_valid.value = 0
+
+    dut._log.info("Correct branch resolution test passed")
+
+# ============================================================
+# Branch recovery tests
+# ============================================================
+
+async def branch_mispredict(dut):
+    dut.branch_resolve_valid.value = 1
+    dut.branch_mispredict.value = 1
+
+    await tick(dut)
+
+    dut.branch_resolve_valid.value = 0
+    dut.branch_mispredict.value = 0
+    await settle()
+
+
+async def branch_assert_no_result(dut, cycles=20):
+    for _ in range(cycles):
+        assert not int(dut.result_valid.value), (
+            "Unexpected completion after branch recovery"
+        )
+        await tick(dut)
+
+
+async def branch_wait_result_valid(dut, timeout=100):
+    for _ in range(timeout):
+        if int(dut.result_valid.value):
+            return
+        await tick(dut)
+
+    assert False, "Timed out waiting for completion"
+
+
+@cocotb.test()
+async def test_load_branch_outstanding_miss(dut):
+    """Squash a speculative load with an outstanding cache miss."""
+
+    await start(dut)
+
+    dut.ram_request_ready.value = 0
+    dut.ram_response_valid.value = 0
+
+    # Speculative load that misses in the cache.
+    dut.disp_under_branch.value = 1
+    await dispatch(dut, MEM_LOAD, 1)
+    dut.disp_under_branch.value = 0
+
+    await issue(dut, MEM_LOAD, 1, addr=0x1000)
+
+    # Ensure the load has generated a cache miss.
+    await wait_for_ram_request(dut)
+
+    assert not int(dut.result_valid.value)
+
+    # Squash while the miss is outstanding.
+    await branch_mispredict(dut)
+
+    await set_issue(dut, MEM_LOAD, 1)
+    assert not int(dut.issue_ready.value), (
+        "Squashed load remains in LQ"
+    )
+
+    # No completion should be generated.
+    await branch_assert_no_result(dut)
+
+    # The old miss may still be outstanding, but the LQ
+    # slot should be reusable after its L1 miss response.
+    await dispatch(dut, MEM_LOAD, 2)
+
+    await set_issue(dut, MEM_LOAD, 2, addr=0x2000)
+    assert int(dut.issue_ready.value), (
+        "Could not reuse squashed load entry"
+    )
+
+
+@cocotb.test()
+async def test_load_branch_completion_flush(dut):
+    """Flush speculative FIFO entries, preserving older entries."""
+
+    await start(dut)
+
+    dut.result_ready.value = 0
+    dut.ram_request_ready.value = 0
+
+    # Older store provides data through store forwarding.
+    dut.disp_under_branch.value = 0
+    await dispatch(dut, MEM_STORE, 1)
+    await issue(
+        dut, MEM_STORE, 1,
+        addr=0x3000,
+        data=0x12345678
+    )
+
+    await branch_wait_result_valid(dut)
+
+    # Consume the store completion.
+    dut.result_ready.value = 1
+    await tick(dut)
+    dut.result_ready.value = 0
+    await settle()
+
+    # Non-speculative load.
+    await dispatch(dut, MEM_LOAD, 2)
+
+    # Speculative loads.
+    dut.disp_under_branch.value = 1
+    await dispatch(dut, MEM_LOAD, 3)
+    await dispatch(dut, MEM_LOAD, 4)
+    dut.disp_under_branch.value = 0
+
+    # Issue a speculative load first, so the FIFO contains
+    # speculative and non-speculative entries interleaved.
+    await issue(dut, MEM_LOAD, 3, addr=0x3000)
+    await tick(dut, 8)
+
+    await issue(dut, MEM_LOAD, 2, addr=0x3000)
+    await tick(dut, 8)
+
+    await issue(dut, MEM_LOAD, 4, addr=0x3000)
+    await tick(dut, 8)
+
+    assert int(dut.result_valid.value), (
+        "Expected buffered completions"
+    )
+
+    assert int(dut.dbg_load_fifo_count.value) == 3
+    assert int(dut.result_tag.value) == 3
+
+    # FIFO should contain tags 3, 2, 4.
+    # Recovery must remove 3 and 4 but preserve 2.
+    await branch_mispredict(dut)
+
+    dut.result_ready.value = 1
+    await settle()
+
+    assert int(dut.result_valid.value)
+    assert int(dut.result_tag.value) == 2
+    assert int(dut.dbg_load_fifo_count.value) == 1
+    value = await wait_for_tag_result(dut, 2)
+
+    assert value == 0x12345678, (
+        f"Incorrect surviving load data: {value:#x}"
+    )
+
+    await branch_assert_no_result(dut)
+
+
+@cocotb.test()
+async def test_load_branch_result_backpressure(dut):
+    """Cancel a speculative completion stalled by the backend."""
+
+    await start(dut)
+
+    dut.disp_under_branch.value = 0
+
+    # Store forwarding avoids needing a RAM response.
+    await dispatch(dut, MEM_STORE, 1)
+    await issue(
+        dut, MEM_STORE, 1,
+        addr=0x4000,
+        data=0xAABBCCDD
+    )
+
+    await wait_for_tag_result(dut, 1)
+
+    # Prevent backend from accepting further completions.
+    dut.result_ready.value = 0
+
+    dut.disp_under_branch.value = 1
+    await dispatch(dut, MEM_LOAD, 2)
+    dut.disp_under_branch.value = 0
+
+    await issue(dut, MEM_LOAD, 2, addr=0x4000)
+
+    await branch_wait_result_valid(dut)
+
+    # Ensure the completion remains pending.
+    for _ in range(5):
+        assert int(dut.result_valid.value)
+        await tick(dut)
+
+    # Mispredict while result_ready is low.
+    await branch_mispredict(dut)
+
+    assert not int(dut.result_valid.value), (
+        "Speculative completion survived misprediction"
+    )
+
+    # Release backpressure.
+    dut.result_ready.value = 1
+    await settle()
+
+    await branch_assert_no_result(dut)
+
+    # A new, non-speculative load must still work.
+    await dispatch(dut, MEM_LOAD, 3)
+    await issue(dut, MEM_LOAD, 3, addr=0x4000)
+
+    value = await wait_for_tag_result(dut, 3)
+
+    assert value == 0xAABBCCDD
+
+# Real cache hierarchy branch recovery; only external RAM is modeled.
+def branch_ram_data(addr):
+    return (0xA5000000 ^ addr) & 0xFFFFFFFF
+
+
+async def branch_ram_responder(dut):
+    pending = None
+    while True:
+        await FallingEdge(dut.clk)
+        dut.ram_request_ready.value = int(pending is None)
+        dut.ram_response_valid.value = int(pending is not None)
+        dut.ram_read_data.value = pending if pending is not None else 0
+        await settle()
+        req = int(dut.ram_request_valid.value) and int(dut.ram_request_ready.value)
+        resp = int(dut.ram_response_valid.value) and int(dut.ram_response_ready.value)
+        if req:
+            assert not int(dut.ram_request_write.value)
+            data = branch_ram_data(int(dut.ram_request_address.value))
+        await RisingEdge(dut.clk)
+        if resp:
+            pending = None
+        if req:
+            pending = data
+
+
+async def branch_wait(dut, predicate, message, timeout=500):
+    for _ in range(timeout):
+        if predicate():
+            return
+        await tick(dut)
+    raise AssertionError(message)
+
+
+@cocotb.test()
+async def test_load_branch_stale_response(dut):
+    """Real L1 hit response coincides with recovery; reuse slot safely."""
+    await start(dut)
+    ram = cocotb.start_soon(branch_ram_responder(dut))
+    base = 0x1000
+    await dispatch(dut, MEM_LOAD, 1)
+    await issue(dut, MEM_LOAD, 1, base)
+    assert await wait_for_tag_result(dut, 1, timeout=500) == branch_ram_data(base)
+    dut.retire_tag.value = 1
+    dut.retire_valid.value = 1
+    await tick(dut)
+    dut.retire_valid.value = 0
+    dut.result_ready.value = 0
+    dut.disp_under_branch.value = 1
+    await dispatch(dut, MEM_LOAD, 2)
+    dut.disp_under_branch.value = 0
+    await issue(dut, MEM_LOAD, 2, base)
+    await branch_wait(dut, lambda: int(dut.dbg_l1_resp_valid.value),
+                      'No real L1 response', timeout=20)
+    assert int(dut.dbg_l1_resp_hit.value), 'Expected a warm L1 hit'
+    old_id = int(dut.dbg_l1_resp_id.value)
+    # Response is registered by L1 and will be consumed on the next edge.
+    await branch_mispredict(dut)
+    assert int(dut.dbg_lq_empty.value)
+    assert int(dut.dbg_discard_response.value) == 0
+    await branch_assert_no_result(dut, 5)
+    await dispatch(dut, MEM_LOAD, 3)
+    await issue(dut, MEM_LOAD, 3, base + 4)
+    await branch_wait(dut, lambda: int(dut.dbg_l1_resp_valid.value),
+                      'Replacement load did not reach L1', timeout=20)
+    assert int(dut.dbg_l1_resp_id.value) == old_id
+    await branch_wait_result_valid(dut)
+    assert int(dut.result_tag.value) == 3
+    assert int(dut.result_value.value) == branch_ram_data(base + 4)
+    dut.result_ready.value = 1
+    await tick(dut)
+    await branch_assert_no_result(dut)
+    ram.cancel()
+
+
+@cocotb.test()
+async def test_load_branch_l1_backpressure(dut):
+    """Fill all real MSHRs, squash a held fifth load, then drain RAM."""
+    await start(dut)
+    dut.result_ready.value = 0
+    addresses = [0x1000 + i * 0x1000 for i in range(5)]
+    for tag, addr in enumerate(addresses[:4], 1):
+        await dispatch(dut, MEM_LOAD, tag)
+        await issue(dut, MEM_LOAD, tag, addr)
+    await branch_wait(dut, lambda: int(dut.dbg_mshr_valid.value) == 15,
+                      'Four MSHRs did not fill')
+    dut.disp_under_branch.value = 1
+    await dispatch(dut, MEM_LOAD, 5)
+    dut.disp_under_branch.value = 0
+    await issue(dut, MEM_LOAD, 5, addresses[4])
+    await branch_wait(dut, lambda: int(dut.dbg_req_held.value),
+                      'Fifth load did not encounter L1 backpressure')
+    assert int(dut.dbg_l1_valid.value) and not int(dut.dbg_l1_ready.value)
+    old_id = int(dut.dbg_l1_id.value)
+    payload = (int(dut.dbg_l1_addr.value), int(dut.dbg_l1_mask.value), old_id)
+    await branch_mispredict(dut)
+    for _ in range(5):
+        assert int(dut.dbg_discard_response.value) & (1 << old_id)
+        assert not int(dut.disp_ready.value), 'Poisoned tail reused early'
+        assert int(dut.dbg_l1_valid.value) and not int(dut.dbg_l1_ready.value)
+        assert payload == (int(dut.dbg_l1_addr.value), int(dut.dbg_l1_mask.value), int(dut.dbg_l1_id.value))
+        await tick(dut)
+    ram = cocotb.start_soon(branch_ram_responder(dut))
+    await branch_wait(dut, lambda: not int(dut.dbg_discard_response.value),
+                      'Real stale L1 response did not drain')
+    assert not int(dut.dbg_req_held.value)
+    assert int(dut.disp_ready.value)
+    # Reuse the poisoned slot while the old cache fill may still be active.
+    await dispatch(dut, MEM_LOAD, 6)
+    await issue(dut, MEM_LOAD, 6, addresses[4] + 4)
+    expected = {i: branch_ram_data(a) for i, a in enumerate(addresses[:4], 1)}
+    expected[6] = branch_ram_data(addresses[4] + 4)
+    # Check every completion, not just the desired tag.
+    for _ in range(1000):
+        if int(dut.result_valid.value):
+            tag = int(dut.result_tag.value)
+            assert tag in expected, f'Unexpected or duplicate completion tag={tag}'
+            assert int(dut.result_value.value) == expected.pop(tag)
+            dut.result_ready.value = 1
+            await tick(dut)
+            dut.result_ready.value = 0
+            await settle()
+        else:
+            await tick(dut)
+        if not expected and not int(dut.dbg_mshr_valid.value):
+            break
+    else:
+        raise AssertionError(f'Incomplete recovery; missing tags {expected}')
+    dut.result_ready.value = 1
+    await branch_assert_no_result(dut, 30)
+    ram.cancel()
