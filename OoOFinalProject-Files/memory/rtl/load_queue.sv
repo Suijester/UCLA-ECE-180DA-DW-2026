@@ -71,6 +71,7 @@ module load_queue (
 
     output logic full,
     output logic empty,
+    output logic lq_busy,
 
     //branch recovery
     input logic br_resolve_valid,
@@ -92,7 +93,7 @@ logic [LQ_SIZE -1:0] discard_response;
 
 assign full = count == LQ_SIZE;
 assign empty = count == 0;
-
+assign lq_busy = !empty || (|discard_response) || req_held;
 
 assign disp_ready = !full && !br_squash && !discard_response[tail];
 assign dispatch_fire = disp_valid && disp_ready;

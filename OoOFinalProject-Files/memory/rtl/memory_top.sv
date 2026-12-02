@@ -17,8 +17,10 @@ module memory_top(
     output logic disp_ready
 );
 
+logic lq_busy;
+
 //TODO: check to make sure understanding of busy is right
-assign backend_if.busy = !sq_empty || !lq_empty;
+assign backend_if.busy = !sq_empty || lq_busy;
 
 logic is_load, is_store;
 
@@ -169,8 +171,11 @@ load_queue u_load_queue (
     .wake_line_addr(wake_line_addr),
 
     .full(lq_full),
-    .empty(lq_empty)
+    .empty(lq_empty),
+    .lq_busy(lq_busy),
 
+    .br_resolve_valid(fe_be_if.branch_resolve_valid),
+    .br_mispredict(fe_be_if.branch_mispredict)
 );
 
 load_result u_load_result (
@@ -193,6 +198,8 @@ load_result u_load_result (
     .store_out_rob_tag(sq_out_rob_tag),
     .store_out_comp_under_branch(sq_out_comp_under_branch),
     
+    .br_resolve_valid(fe_be_if.branch_resolve_valid),
+    .br_mispredict(fe_be_if.branch_mispredict),
 
     //to writeback/rob
     .result_valid(backend_if.result_valid),
@@ -315,10 +322,6 @@ store_forward u_store_forward (
     .sq_word_addr(sq_word_addr),
     .sq_bytes_accessed(sq_bytes_accessed),
     .sq_write_data(sq_write_data),
-
-    // cache word (l1_cache resp_read_data, or the MSHR early-restart word)
-    //TODO: check about the necessity of cache_read_data
-    .cache_read_data('b0),
 
     // result (to load_result for extract / extend)
    .fwd_data(sq_fwd_data),
