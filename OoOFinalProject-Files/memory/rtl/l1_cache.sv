@@ -203,7 +203,7 @@ module l1_cache (
     logic [L1_INDEX_BITS-1:0] write_dest;
     l1_way_ptr_t matching_way; 
 
-    assign commit_write = (fill_valid && fill_ready) || (req_valid && req_ready && tag_hi && req_is_store);
+    assign commit_write = (fill_valid && fill_ready) || (req_valid && req_ready && tag_hit && req_is_store);
     assign write_dest = (fill_valid && fill_ready) ? fill_index : req_index;
     assign matching_way = (fill_valid && fill_ready) ? victim_way : tag_hit_way;
 
