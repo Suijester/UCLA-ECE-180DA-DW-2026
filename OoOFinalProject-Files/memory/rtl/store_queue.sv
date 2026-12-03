@@ -89,13 +89,13 @@ module store_queue (
     // per-field storage (flops: valid/retired/under_branch change every cycle
     // and are read in parallel, like l1_valid in l1_cache)
     logic [SQ_SIZE-1:0] sq_retired;
-    logic [SQ_SIZE-1:0] sq_under_branch;
+    logic [SQ_SIZE-1:0] sq_under_branch; // set at dispatch, cleared at branch resolve
     rob_tag_t sq_rob_tag [SQ_SIZE];
     logic [XLEN-1:0] sq_pc [SQ_SIZE];                 // saved at dispatch, reported at issue
 
     // pointers: one extra wrap bit above the index
     //   empty: head == tail      full: same index, different wrap bit
-    st_ptr_t head, tail;
+    st_ptr_t head, tail; // head = oldest entry, tail = next free entry (dispatch writes to tail)
     st_idx_t head_idx, tail_idx;
 
     assign head_idx = head[SQ_IDX_BITS-1:0];
@@ -126,18 +126,18 @@ module store_queue (
     assign survivors = st_ptr_t'($countones(sq_valid & ~sq_squash_mask));
 
     // ---------------------------------------------------------------------
-    // dispatch: take the tail entry, address not known yet
+    // dispatch: take the tail entry, address not known yet, not retired, store's ROB tag saved, tail moves back one seat
     //   (a store on the mispredicted path arriving with the squash is dropped)
     // ---------------------------------------------------------------------
-    logic disp_fire, disp_keep, disp_under_branch;
+    logic disp_fire, disp_keep, disp_under_branch; // disp_keep = disp_fire && not squashed this cycle 
     st_ptr_t disp_ptr;
     st_idx_t disp_idx;
 
     assign disp_under_branch = disp_inst.under_unresolved_branch;
-    assign disp_ready = !sq_full;
-    assign disp_fire = disp_valid && disp_ready;
+    assign disp_ready = !sq_full; // seat is free 
+    assign disp_fire = disp_valid && disp_ready;       // store wants to dispatch and the SQ has a free seat
     assign disp_keep = disp_fire && !(br_squash && disp_under_branch);
-    assign disp_ptr = br_squash ? (head + survivors) : tail;
+    assign disp_ptr = br_squash ? (head + survivors) : tail;    // its seat = back of the line 
     assign disp_idx = disp_ptr[SQ_IDX_BITS-1:0];
     assign disp_st_ptr = disp_ptr;
 
@@ -151,23 +151,23 @@ module store_queue (
     always_comb begin : SQ_FIND_ISSUE
         issue_found = 1'b0;
         issue_idx = '0;
-        for (int i = 0; i < SQ_SIZE; i++) begin
-            if (sq_valid[i] && !sq_addr_valid[i] && (sq_rob_tag[i] == issue_rob_tag)) begin
+        for (int i = 0; i < SQ_SIZE; i++) begin      //checks all 8 spots in the store queue to find the one with the matching ROB tag
+            if (sq_valid[i] && !sq_addr_valid[i] && (sq_rob_tag[i] == issue_rob_tag)) begin //found the entry with the matching ROB tag
                 issue_found = 1'b1;
                 issue_idx = st_idx_t'(i);
             end
         end
     end
 
-    logic issue_fire, issue_keep;
-    assign issue_ready = issue_found && (!comp_valid || comp_ready);
-    assign issue_fire = issue_valid && issue_ready;
+    logic issue_fire, issue_keep; // issue_keep = issue_fire && not squashed this cycle
+    assign issue_ready = issue_found && (!comp_valid || comp_ready);    // only accept if the completion register is free (or being emptied)
+    assign issue_fire = issue_valid && issue_ready;         // a store is being filled this cycle
     assign issue_keep = issue_fire && !sq_squash_mask[issue_idx];   // squashed this cycle: drop it
 
     // report the filled store: the wrap bit can't come from issue_idx alone,
     // so rebuild the full pointer as head + the entry's distance from the head
-    assign issue_done = issue_keep;
-    assign issue_st_ptr = head + st_ptr_t'(st_idx_t'(issue_idx - head_idx));
+    assign issue_done = issue_keep;     // a store was filled this cycle
+    assign issue_st_ptr = head + st_ptr_t'(st_idx_t'(issue_idx - head_idx));        // its full SQ pointer, wrap bit included
     assign issue_pc = sq_pc[issue_idx];
 
     // ---------------------------------------------------------------------
@@ -177,7 +177,7 @@ module store_queue (
     assign comp_fire = comp_valid && comp_ready;
 
     // ---------------------------------------------------------------------
-    // retirement: a store has retired once the ROB head has moved past it
+    // Retirement stage: a store has retired once the ROB head has moved past it
     //   rob_tag_distance(head, store) = 0          store is at the head, not retired
     //                                 1..16         head is past it -> retired
     //                                 larger        store is still ahead of the head
@@ -186,6 +186,7 @@ module store_queue (
     // ---------------------------------------------------------------------
     logic [SQ_SIZE-1:0] retire_now;
     rob_tag_flat_t head_dist [SQ_SIZE];
+
 
     always_comb begin : SQ_RETIRE_DETECT
         for (int i = 0; i < SQ_SIZE; i++) begin
@@ -220,13 +221,14 @@ module store_queue (
     assign head_wake = wake_valid && (wake_line_addr == head_line);
 
     
-    // payload storage (no reset needed: only read when sq_valid / sq_addr_valid is set)
+    // payload storage
+    // fill in the entry at disp_idx at dispatch, then fill its address/data at issue_idx at issue
     always_ff @(posedge clk) begin : SQ_PAYLOAD
-        if (disp_keep) begin
-            sq_rob_tag[disp_idx] <= disp_inst.rob_tag;
+        if (disp_keep) begin        // at Dispatch stage
+            sq_rob_tag[disp_idx] <= disp_inst.rob_tag;      //remember the ROB tag for issue and retirement
             sq_pc[disp_idx] <= disp_inst.decoded.pc;
         end
-        if (issue_keep) begin
+        if (issue_keep) begin      // at Issue stage
             sq_word_addr[issue_idx] <= issue_word_addr;
             sq_bytes_accessed[issue_idx] <= issue_bytes_accessed;
             sq_write_data[issue_idx] <= issue_write_data;
@@ -234,7 +236,7 @@ module store_queue (
     end
 
     // ---------------------------------------------------------------------
-    // control state
+    // control state: sequential logic for head/tail pointers, valid/retired/under_branch bits, and completion register
     // ---------------------------------------------------------------------
     always_ff @(posedge clk) begin : SQ_CONTROL
         if (!rst_n) begin
@@ -267,11 +269,11 @@ module store_queue (
 
             // 3. dispatch (after the squash so it lands at the rolled-back tail)
             if (disp_keep) begin
-                sq_valid[disp_idx] <= 1'b1;
-                sq_addr_valid[disp_idx] <= 1'b0;
-                sq_retired[disp_idx] <= 1'b0;
-                sq_under_branch[disp_idx] <= disp_under_branch && !br_correct;
-                tail <= disp_ptr + 1'b1;
+                sq_valid[disp_idx] <= 1'b1; //seat taken
+                sq_addr_valid[disp_idx] <= 1'b0;    // address/data not known yet
+                sq_retired[disp_idx] <= 1'b0;   // not retired yet
+                sq_under_branch[disp_idx] <= disp_under_branch && !br_correct;  // set if the store is on the mispredicted path, cleared at branch resolve
+                tail <= disp_ptr + 1'b1;        // next free entry
             end
 
             // 4. issue: address/data are now known
@@ -279,14 +281,14 @@ module store_queue (
                 sq_addr_valid[issue_idx] <= 1'b1;
             end
 
-            // 5. completion: valid/ready handshake, held until load_result takes it,
+            // 5. Completion Stage: valid/ready handshake, held until load_result takes it,
             //    except that a branch resolve updates it like load_queue's held result:
             //    a mispredict drops a squashed store's completion, a correct resolve
             //    clears comp_under_branch
-            if (issue_keep) begin
-                comp_valid <= 1'b1;
-                comp_rob_tag <= issue_rob_tag;
-                comp_under_branch <= sq_under_branch[issue_idx] && !br_correct;
+            if (issue_keep) begin 
+                comp_valid <= 1'b1;         //done message 
+                comp_rob_tag <= issue_rob_tag; //specifies which store is done 
+                comp_under_branch <= sq_under_branch[issue_idx] && !br_correct; // set if the store is on the mispredicted path, cleared at branch resolve
             end else if (comp_fire) begin
                 comp_valid <= 1'b0;
             end else if (comp_valid && br_squash && comp_under_branch) begin
@@ -295,7 +297,7 @@ module store_queue (
                 comp_under_branch <= 1'b0;                // its branch resolved correctly
             end
 
-            // 6. drain handshake with L1 (the head entry is retired, so a squash never touches it)
+            // 6. Drain handshake with L1 (the head entry is retired, so a squash never touches it)
             if (drain_fire) drain_pending <= 1'b1;
 
             if (drain_hit) begin
