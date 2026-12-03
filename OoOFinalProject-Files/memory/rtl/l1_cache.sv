@@ -198,23 +198,25 @@ module l1_cache (
         end
     end
 
+    // prevent BRAM from needing two ports by preselecting the destination
+    logic commit_write;
+    logic [L1_INDEX_BITS-1:0] write_dest;
+    l1_way_ptr_t matching_way; 
+
+    assign commit_write = (fill_valid && fill_ready) || (req_valid && req_ready && tag_hi && req_is_store);
+    assign write_dest = (fill_valid && fill_ready) ? fill_index : req_index;
+    assign matching_way = (fill_valid && fill_ready) ? victim_way : tag_hit_way;
+
     // bram handler (vendor blocks don't support reset)
     // explicitly generate each way (create L1_WAYS banks)
     generate 
         for (genvar i = 0; i < L1_WAYS; i++) begin : g_ways_data
             always_ff @(posedge clk) begin
-                // fill L1 from MSHRS
-                if (fill_valid && fill_ready && (victim_way == i)) begin
+                if (commit_write && (matching_way == i)) begin
                     for (int b = 0; b < BLOCK_SIZE; b++) begin // process per-byte for bram inference
-                        l1_data[i][fill_index][b*8 +: 8] <= fill_line.data[b*8 +: 8];
-                    end
-                end
-
-                // on store hit, directly modify data in cache
-                else if (req_valid && req_ready && req_is_store && tag_hit && (tag_hit_way == i)) begin
-                    for (int b = 0; b < BLOCK_SIZE; b++) begin
-                        if (store_en[b])
-                            l1_data[i][req_index][b*8 +: 8] <= req_write_data[b[1:0]*8 +: 8];
+                        if ((fill_ready && fill_valid) || store_en[b]) 
+                            l1_data[i][write_dest][b*8 +: 8] <= (fill_valid && fill_ready) ? fill_line.data[b*8 +: 8] :
+                                                                                             req_write_data[b[1:0]*8 +: 8];
                     end
                 end
 
