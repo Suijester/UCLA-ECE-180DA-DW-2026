@@ -190,7 +190,10 @@ module store_queue (
 
     always_comb begin : SQ_RETIRE_DETECT
         for (int i = 0; i < SQ_SIZE; i++) begin
-            head_dist[i] = rob_tag_distance(rob_head_tag, sq_rob_tag[i]);
+            head_dist[i] = rob_tag_distance(rob_head_tag, sq_rob_tag[i]);       
+            //calcualte the distance between the head and the store's ROB tag
+            // a store is retired if its ROB tag is older than the head's ROB tag (distance > 0) 
+            // and the distance is less than or equal to the number of entries in the
             retire_now[i] = sq_valid[i] && sq_addr_valid[i] && !sq_retired[i]
                          && (head_dist[i] != '0)
                          && (head_dist[i] <= rob_tag_flat_t'(ROB_ENTRY_COUNT));
