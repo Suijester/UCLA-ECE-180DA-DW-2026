@@ -207,6 +207,10 @@ module l1_cache (
     assign write_dest = (fill_valid && fill_ready) ? fill_index : req_index;
     assign matching_way = (fill_valid && fill_ready) ? victim_way : tag_hit_way;
 
+    // pick fill or req for read
+    logic [L1_INDEX_BITS-1:0] read_dest;
+    assign read_dest = (fill_valid) ? fill_index : req_index;
+
     // bram handler (vendor blocks don't support reset)
     // explicitly generate each way (create L1_WAYS banks)
     generate 
@@ -221,7 +225,7 @@ module l1_cache (
                 end
 
                 // read out data
-                l1_rd_out_data[i] <= (fill_valid) ? l1_data[i][fill_index] : l1_data[i][req_index];
+                l1_rd_out_data[i] <= l1_data[i][read_dest];
             end
         end
     endgenerate
