@@ -6,8 +6,8 @@ import rv32_ooo_pkg::*;
 // predicts which older store a load will read from, so the load waits only for
 // that store instead of every older store (STORE_SET_DISAMBIG mode).
 //
-//   SSIT (store set id table): SSIT_SIZE entries, indexed by PC -> {valid, set id}
-//   LFST (last fetched store table): LFST_SIZE entries, indexed by set id
+// SSIT = Store Set Identifier Table: SSIT_SIZE entries, indexed by PC -> {valid, set id}
+// LFST = Last Fetched Store Table: LFST_SIZE entries, indexed by set id
 //        -> {valid, SQ pointer of the last dispatched store in that set}
 //
 // dispatch, per lane (2-wide, lane 0 older than lane 1):
@@ -23,10 +23,7 @@ import rv32_ooo_pkg::*;
 // every SSIT_CLEAR_CYCLES cycles the SSIT is cleared so stale pairs stop
 //   costing waits
 // recovery: a squashed store must not stay in the LFST (mispredict mask or full flush)
-//
-// wait tags are SQ POINTERS (st_ptr_t, with the wrap bit), not indices: if the
-// store has already drained and its slot was reused --> the load queue can tell
-// by comparing against the SQ head and stop waiting.
+
 
 module store_sets #(
     parameter int SSIT_CLEAR_CYCLES = 16384
@@ -35,38 +32,38 @@ module store_sets #(
     input logic rst_n,
 
     //dispatch (from the accepted dispatch bundle, lane 0 is older)
-    input logic [1:0] disp_valid,
-    input logic [1:0] disp_is_load,
-    input logic [1:0] disp_is_store,
-    input logic [XLEN-1:0] disp_pc [2],
+    input logic [1:0] disp_valid,       // dispatch lane valid
+    input logic [1:0] disp_is_load,     // dispatch lane is a load
+    input logic [1:0] disp_is_store,    // dispatch lane is a store
+    input logic [XLEN-1:0] disp_pc [2],     // dispatch lane PC
     input st_ptr_t disp_st_ptr [2],          // SQ slot given to a store lane
 
     output logic [1:0] disp_wait_valid,      // this lane must wait for a store
-    output st_ptr_t disp_wait_st_ptr [2],    
+    output st_ptr_t disp_wait_st_ptr [2],       // SQ slot of the store this lane must wait for
 
     // a store issued (its address and data are now in the SQ)
-    input logic st_issue_valid,
-    input st_ptr_t st_issue_ptr,
+    input logic st_issue_valid,     // a store was issued this cycle
+    input st_ptr_t st_issue_ptr,    // SQ slot of the store that was issued
 
     // memory-order violation detected (from the LQ/SQ search)
-    input logic viol_valid,
-    input logic [XLEN-1:0] viol_load_pc,
-    input logic [XLEN-1:0] viol_store_pc,
+    input logic viol_valid,         // a load read from an older store that was not the last dispatched store in its set
+    input logic [XLEN-1:0] viol_load_pc,        // PC of the load that violated
+    input logic [XLEN-1:0] viol_store_pc,       // PC of the older store that violated
 
     // recovery
-    input logic flush_all,
+    input logic flush_all,      // full pipeline flush
     input logic [SQ_SIZE-1:0] sq_squash_mask  // SQ slots freed by a mispredict this cycle
 );
 
-    localparam int SSIT_IDX_BITS = $clog2(SSIT_SIZE);
+    localparam int SSIT_IDX_BITS = $clog2(SSIT_SIZE);       
     localparam int SQ_IDX_BITS = $clog2(SQ_SIZE);
 
     // tables
-    logic [SSIT_SIZE-1:0] ssit_valid;
-    ssit_t ssit_id [SSIT_SIZE];
+    logic [SSIT_SIZE-1:0] ssit_valid;       //SSIT entry valid
+    ssit_t ssit_id [SSIT_SIZE];             //SSIT entry set id
 
-    logic [LFST_SIZE-1:0] lfst_valid;
-    st_ptr_t lfst_st_ptr [LFST_SIZE];
+    logic [LFST_SIZE-1:0] lfst_valid;       //LFST entry valid
+    st_ptr_t lfst_st_ptr [LFST_SIZE];       //LFST entry SQ pointer of the last dispatched store in that set
 
     // set id each in-flight store was dispatched with (so issue can find its LFST entry)
     logic [SQ_SIZE-1:0] sq_has_set;
@@ -147,50 +144,50 @@ module store_sets #(
     st_idx_t issue_idx;
     assign issue_idx = st_issue_ptr[SQ_IDX_BITS-1:0];
 
-    always_ff @(posedge clk) begin : SSIT_UPDATE
-        if (!rst_n) begin
+    always_ff @(posedge clk) begin : SSIT_UPDATE        // update the SSIT and LFST tables
+        if (!rst_n) begin       // reset: clear the SSIT and LFST tables
             ssit_valid <= '0;
             clear_count <= '0;
             next_new_id <= '0;
-        end else begin
+        end else begin          // normal operation: update the SSIT and LFST tables
             clear_count <= clear_count + 1'b1;
 
-            if (clear_now) begin
+            if (clear_now) begin            // clear the SSIT table every SSIT_CLEAR_CYCLES cycles
                 ssit_valid <= '0;
             end else if (viol_valid) begin
                 ssit_valid[viol_ld_idx] <= 1'b1;
                 ssit_valid[viol_st_idx] <= 1'b1;
                 ssit_id[viol_ld_idx] <= viol_set;
                 ssit_id[viol_st_idx] <= viol_set;
-                if (!viol_ld_in_set && !viol_st_in_set)
+                if (!viol_ld_in_set && !viol_st_in_set)         // both PCs were not in a set, so we used a new set id
                     next_new_id <= next_new_id + 1'b1;
             end
         end
     end
 
-    always_ff @(posedge clk) begin : LFST_UPDATE
+    always_ff @(posedge clk) begin : LFST_UPDATE            // update the LFST table and the per-store set id
         if (!rst_n || flush_all) begin
             lfst_valid <= '0;
             sq_has_set <= '0;
         end else begin
             // 1. squashed stores leave the LFST
-            for (int s = 0; s < LFST_SIZE; s++) begin
+            for (int s = 0; s < LFST_SIZE; s++) begin       // if the store in this LFST entry was squashed, invalidate the entry
                 if (lfst_valid[s] && sq_squash_mask[lfst_st_ptr[s][SQ_IDX_BITS-1:0]])
                     lfst_valid[s] <= 1'b0;
             end
             sq_has_set <= sq_has_set & ~sq_squash_mask;
 
             // 2. an issued store no longer needs to be waited on
-            if (st_issue_valid && sq_has_set[issue_idx]) begin
+            if (st_issue_valid && sq_has_set[issue_idx]) begin      
                 if (lfst_valid[sq_set_id[issue_idx]] && (lfst_st_ptr[sq_set_id[issue_idx]] == st_issue_ptr))
-                    lfst_valid[sq_set_id[issue_idx]] <= 1'b0;
+                    lfst_valid[sq_set_id[issue_idx]] <= 1'b0;   
                 sq_has_set[issue_idx] <= 1'b0;
             end
 
             // 3. newly dispatched stores become their set's last store
             //    (written last so they win over 1 and 2; lane 1 is younger, so it wins over lane 0)
-            for (int l = 0; l < 2; l++) begin
-                if (disp_in_set[l] && disp_is_store[l]) begin
+            for (int l = 0; l < 2; l++) begin           // for each dispatch lane
+                if (disp_in_set[l] && disp_is_store[l]) begin       // this store is in a set, so it becomes the LFST entry for that set
                     lfst_valid[disp_set[l]] <= 1'b1;
                     lfst_st_ptr[disp_set[l]] <= disp_st_ptr[l];
                     sq_has_set[disp_st_ptr[l][SQ_IDX_BITS-1:0]] <= 1'b1;
