@@ -73,7 +73,7 @@ module store_queue_tb_wrapper
 
     assign comp_rob_tag = flatten_rob_tag(comp_tag_s);
 
-    store_queue dut (
+    store_queue dut (       // instantiate the store_queue module
         .clk(clk), .rst_n(rst_n),
         .disp_valid(disp_valid), .disp_inst(disp_inst_s),
         .disp_ready(disp_ready), .disp_st_ptr(disp_st_ptr),

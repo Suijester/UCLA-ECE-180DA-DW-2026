@@ -22,7 +22,7 @@ def line_of(word_addr):
     return word_addr >> 4
 
 
-def idle_inputs(dut):
+def idle_inputs(dut):       // set all inputs to idle values (not valid, not ready)
     dut.disp_valid.value = 0
     dut.disp_rob_tag.value = 0
     dut.disp_under_branch.value = 0
@@ -47,13 +47,13 @@ async def settle():
     await Timer(1, units="ns")
 
 
-async def tick(dut):
+async def tick(dut):   
     """Advance one clock; return just after the next falling edge."""
     await RisingEdge(dut.clk)
     await FallingEdge(dut.clk)
 
 
-async def setup(dut):
+async def setup(dut):           // start the clock, reset the DUT, and set idle inputs
     cocotb.start_soon(Clock(dut.clk, 10, units="ns").start())
     idle_inputs(dut)
     dut.rob_head_tag.value = tag(0)
@@ -64,7 +64,7 @@ async def setup(dut):
     await settle()
 
 
-async def dispatch(dut, rob_index, under_branch=0, pc=0):
+async def dispatch(dut, rob_index, under_branch=0, pc=0):       //Dispatch one store: it takes the tail entry, with no address yet.
     """Dispatch one store: it takes the tail entry, with no address yet.
     Returns the SQ pointer it was given (disp_st_ptr)."""
     dut.disp_valid.value = 1
@@ -80,7 +80,7 @@ async def dispatch(dut, rob_index, under_branch=0, pc=0):
     return st_ptr
 
 
-async def issue(dut, rob_index, addr, data, bytes_en=0xF):
+async def issue(dut, rob_index, addr, data, bytes_en=0xF):      //Issue one store: fills its entry, and its completion appears next cycle.
     """Issue one store: fills its entry, and its completion appears next cycle."""
     dut.issue_valid.value = 1
     dut.issue_rob_tag.value = tag(rob_index)
@@ -98,7 +98,7 @@ async def issue(dut, rob_index, addr, data, bytes_en=0xF):
     return reported            # (issue_done, issue_st_ptr, issue_pc) in the issue cycle
 
 
-async def alloc(dut, rob_index, addr, data, bytes_en=0xF, under_branch=0):
+async def alloc(dut, rob_index, addr, data, bytes_en=0xF, under_branch=0):      //Dispatch a store, then issue it right away.
     """Dispatch a store, then issue it right away."""
     await dispatch(dut, rob_index, under_branch)
     await issue(dut, rob_index, addr, data, bytes_en)
@@ -125,7 +125,7 @@ async def drain_one(dut, expect_addr, expect_data, hit=True):
     await settle()
 
 
-@cocotb.test()
+@cocotb.test()      //no stores: the load gets the cache value
 async def test_reset_state(dut):
     """After reset the queue is empty and ready."""
     await setup(dut)
@@ -136,7 +136,7 @@ async def test_reset_state(dut):
     assert dut.comp_valid.value == 0
 
 
-@cocotb.test()
+@cocotb.test()          //a single store that partially overlaps the load: only the overlapping bytes are forwarded
 async def test_fill_to_full(dut):
     """Eight dispatches fill the queue; the ninth is refused."""
     await setup(dut)
@@ -149,7 +149,7 @@ async def test_fill_to_full(dut):
     dut.disp_valid.value = 0
 
 
-@cocotb.test()
+@cocotb.test()          //a single store that partially overlaps the load: only the overlapping bytes are forwarded
 async def test_no_drain_before_retire(dut):
     """A store at the ROB head (distance 0) is not retired and must not drain."""
     await setup(dut)
@@ -161,7 +161,7 @@ async def test_no_drain_before_retire(dut):
         assert dut.drain_valid.value == 0, "drained a store before it retired"
 
 
-@cocotb.test()
+@cocotb.test()              // a single store that partially overlaps the load: only the overlapping bytes are forwarded
 async def test_retire_and_drain_in_order(dut):
     """Stores drain in program order once the ROB head passes them."""
     await setup(dut)
@@ -183,7 +183,7 @@ async def test_retire_and_drain_in_order(dut):
     assert dut.sq_empty.value == 1
 
 
-@cocotb.test()
+@cocotb.test()              // a single store that partially overlaps the load: only the overlapping bytes are forwarded
 async def test_retire_across_generation_wrap(dut):
     """Retirement uses the modular tag distance, so it works across the ROB wrap."""
     await setup(dut)
@@ -195,7 +195,7 @@ async def test_retire_across_generation_wrap(dut):
     assert dut.sq_empty.value == 1
 
 
-@cocotb.test()
+@cocotb.test()          // a single store that partially overlaps the load: only the overlapping bytes are forwarded
 async def test_miss_waits_for_wake_then_retries(dut):
     """An L1 miss holds the head until the MSHR wakes its line, then the store retries."""
     await setup(dut)
@@ -218,7 +218,7 @@ async def test_miss_waits_for_wake_then_retries(dut):
     assert dut.sq_empty.value == 1
 
 
-@cocotb.test()
+@cocotb.test()      // single store that partially overlaps the load: only the overlapping bytes are forwarded
 async def test_wake_same_cycle_as_miss(dut):
     """If the wake lands with the miss response, the store retries instead of hanging."""
     await setup(dut)
@@ -378,7 +378,7 @@ async def test_other_line_wake_in_flight_ignored(dut):
     await drain_one(dut, 0xC00, 0xC0, hit=True)
     assert dut.sq_empty.value == 1
 
-@cocotb.test()
+@cocotb.test()      // after dispatch the entry has no address and no completion; issue fills it
 async def test_dispatch_then_issue_fills_entry(dut):
     """After dispatch the entry has no address and no completion; issue fills it."""
     await setup(dut)
@@ -395,7 +395,7 @@ async def test_dispatch_then_issue_fills_entry(dut):
     assert int(dut.sq_addr_valid.value) == 0b1
 
 
-@cocotb.test()
+@cocotb.test()      //stores may issue in any order, but still drain in program order
 async def test_out_of_order_issue_drains_in_order(dut):
     """Stores may issue in any order, but still drain in program order."""
     await setup(dut)
@@ -445,7 +445,7 @@ async def test_completion_held_until_ready(dut):
 
 
 
-@cocotb.test()
+@cocotb.test()      // a completion waiting for comp_ready is dropped if its store is squashed
 async def test_squash_drops_held_completion(dut):
     """A completion waiting for comp_ready is dropped if its store is squashed."""
     await setup(dut)
@@ -463,7 +463,7 @@ async def test_squash_drops_held_completion(dut):
     assert dut.comp_valid.value == 0, "sent a completion for a squashed store"
 
 
-@cocotb.test()
+@cocotb.test()      // a held completion's under_branch bit clears when its branch resolves correctly
 async def test_correct_resolve_updates_held_completion(dut):
     """A held completion's under_branch bit clears when its branch resolves correctly."""
     await setup(dut)
@@ -478,7 +478,7 @@ async def test_correct_resolve_updates_held_completion(dut):
     assert dut.comp_under_branch.value == 0, "completion still marked under a resolved branch"
 
 
-@cocotb.test()
+@cocotb.test()      //issue reports the store's full SQ pointer (as given at dispatch) and its PC.
 async def test_issue_reports_st_ptr_and_pc(dut):
     """Issue reports the store's full SQ pointer (as given at dispatch) and its PC."""
     await setup(dut)
@@ -492,7 +492,7 @@ async def test_issue_reports_st_ptr_and_pc(dut):
     assert ptr == p0 and pc == 0x400, f"got ptr {ptr} pc {pc:#x}, expected {p0} 0x400"
 
 
-@cocotb.test()
+@cocotb.test()          // after the queue wraps around, issue_st_ptr still carries the wrap bit
 async def test_issue_st_ptr_keeps_wrap_bit(dut):
     """After the queue wraps around, issue_st_ptr still carries the wrap bit."""
     await setup(dut)

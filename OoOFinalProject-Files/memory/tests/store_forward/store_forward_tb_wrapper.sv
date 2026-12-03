@@ -25,7 +25,7 @@ module store_forward_tb_wrapper
     logic [3:0] bytes_arr [SQ_SIZE];
     logic [XLEN-1:0] data_arr [SQ_SIZE];
 
-    always_comb begin
+    always_comb begin           // flatten the unpacked arrays into flat vectors for cocotb
         for (int i = 0; i < SQ_SIZE; i++) begin
             word_addr_arr[i] = sq_word_addr_flat[i*XLEN +: XLEN];
             bytes_arr[i] = sq_bytes_accessed_flat[i*4 +: 4];
@@ -33,7 +33,7 @@ module store_forward_tb_wrapper
         end
     end
 
-    store_forward dut (
+    store_forward dut (     // instantiate the store_forward module
         .ld_word_addr(ld_word_addr),
         .ld_bytes_accessed(ld_bytes_accessed),
         .ld_sq_tail(ld_sq_tail),
